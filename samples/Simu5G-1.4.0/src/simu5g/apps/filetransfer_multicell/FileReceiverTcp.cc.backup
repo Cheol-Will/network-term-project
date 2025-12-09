@@ -1,0 +1,193 @@
+#include "FileReceiverTcp.h"
+#include <limits>
+#include <iomanip>  
+
+namespace simu5g {
+Define_Module(FileReceiverTcp);
+}
+
+using namespace inet;
+using namespace omnetpp;
+using namespace std;
+
+void simu5g::FileReceiverTcp::initialize(int stage)
+{
+    cSimpleModule::initialize(stage);
+
+    if (stage == INITSTAGE_LOCAL)
+    {
+        _rx_count = 0;
+        _rx_byte_sum_window = 0;
+        _tx_seq_id = 0;
+        _rx_seq_id = 0;
+        _loss_seq_id_cnt = 0;
+        _time_delay_sum = SIMTIME_ZERO;
+        _time_packet_last = SIMTIME_ZERO;
+        _time_last_inst_tp_cal = SIMTIME_ZERO;
+        _time_window_size = WINDOW_SIZE;
+        _temp_str.str("");
+        _temp_str.clear();
+        _temp_str_counter = 0;
+
+        stringstream fileName;
+        int ueIndex = getParentModule()->getIndex();
+        std::ostringstream ueStr;
+        ueStr << std::setw(2) << std::setfill('0') << ueIndex;
+        int runNumber = getEnvir()->getConfigEx()->getActiveRunNumber();
+        std::ostringstream runStr;
+        runStr << std::setw(2) << std::setfill('0') << runNumber;
+
+        fileName << "results/tcp_run" << runStr.str() << "_ue" << ueStr.str() << "_stats.csv";
+        
+        _result_csv.open(fileName.str());
+        if (_result_csv.is_open())
+        {
+            _result_csv << "Time,Rx_ID,Rx_Delay,Rx_Gap,Inst_Tp,LossRate\n";
+        }
+    }
+    else if (stage == INITSTAGE_APPLICATION_LAYER)
+    {
+        int port = par("localPort");
+        if (port != -1)
+        {
+            socket.setOutputGate(gate("socketOut"));
+            socket.setCallback(this);
+            socket.bind(port);
+            socket.listen();
+        }
+    }
+}
+
+void simu5g::FileReceiverTcp::handleMessage(cMessage *msg)
+{
+    if (msg->isSelfMessage()) return;
+    socket.processMessage(msg);
+}
+
+void simu5g::FileReceiverTcp::socketDataArrived(TcpSocket *sock, Packet *packet, bool urgent)
+{
+    // INET의 TCP는 패킷 단위로 전달함 (우리가 생각한 것과 다름!)
+    // 그냥 UDP처럼 처리하면 됨
+    processPacket(packet);
+}
+
+void simu5g::FileReceiverTcp::processPacket(Packet *packet)
+{
+    // UDP와 동일하게 처리
+    // INET TCP는 이미 완전한 패킷을 전달하므로 문제없음
+    
+    // 하지만 안전하게 처리하기 위해 try-catch 사용
+    try {
+        auto fileHeader = packet->peekAtFront<FilePacket>();
+        if (!fileHeader) {
+            delete packet;
+            return;
+        }
+        
+        _tx_seq_id = fileHeader->getIDframe();
+
+        if (_rx_seq_id > 0) {
+            int missing = _tx_seq_id - (_rx_seq_id + 1);
+            if (missing > 0)
+                _loss_seq_id_cnt += missing;
+        }
+        _rx_seq_id = _tx_seq_id;
+        _rx_count++;
+
+        if (simTime() > getSimulation()->getWarmupPeriod())
+        {
+            SimTime rx_time = simTime();
+            int rx_data_size = fileHeader->getPayloadSize();
+            SimTime tx_time = fileHeader->getPayloadTimestamp();
+            SimTime rx_delay = rx_time - tx_time;
+            _time_delay_sum += rx_delay;
+
+            SimTime time_since_last_packet = SIMTIME_ZERO;
+            if (_time_packet_last > SIMTIME_ZERO)
+                time_since_last_packet = rx_time - _time_packet_last;
+            _time_packet_last = rx_time;
+
+            double inst_tp = 0.0;
+            _rx_byte_sum_window += rx_data_size;
+            if (rx_time - _time_last_inst_tp_cal >= _time_window_size)
+            {
+                SimTime win = rx_time - _time_last_inst_tp_cal;
+                inst_tp = (double)_rx_byte_sum_window / win.dbl();
+                _rx_byte_sum_window = 0;
+                _time_last_inst_tp_cal = rx_time;
+            }
+
+            double loss_rate = 0.0;
+            if (_tx_seq_id > 0)
+                loss_rate = (double)_loss_seq_id_cnt / (double)(_tx_seq_id + 1);
+
+            _temp_str << rx_time.dbl() << "," << _rx_count << "," << rx_delay << ","
+                      << time_since_last_packet << "," << inst_tp << "," << loss_rate << "\n";
+            _temp_str_counter++;
+
+            if (_temp_str_counter >= 200)
+            {
+                if (_result_csv.is_open())
+                {
+                    _result_csv << _temp_str.str();
+                    _result_csv.flush();
+                }
+                _temp_str.str("");
+                _temp_str.clear();
+                _temp_str_counter = 0;
+            }
+        }
+    }
+    catch (const std::exception& e) {
+        EV_WARN << "Error processing packet: " << e.what() << "\n";
+    }
+    
+    delete packet;
+}
+
+void simu5g::FileReceiverTcp::socketAvailable(TcpSocket *socket, TcpAvailableInfo *availableInfo)
+{
+    socket->accept(availableInfo->getNewSocketId());
+}
+
+void simu5g::FileReceiverTcp::socketEstablished(TcpSocket *socket) {}
+
+void simu5g::FileReceiverTcp::socketPeerClosed(TcpSocket *socket) 
+{ 
+    socket->close(); 
+}
+
+void simu5g::FileReceiverTcp::socketClosed(TcpSocket *socket) {}
+
+void simu5g::FileReceiverTcp::socketFailure(TcpSocket *socket, int code) {}
+
+void simu5g::FileReceiverTcp::socketStatusArrived(TcpSocket *socket, TcpStatusInfo *status) 
+{ 
+    delete status; 
+}
+
+void simu5g::FileReceiverTcp::socketDeleted(TcpSocket *socket) {}
+
+void simu5g::FileReceiverTcp::finish()
+{
+    double avg_delay = 0.0;
+    SimTime cum_set_time = simTime() - getSimulation()->getWarmupPeriod();
+    if (cum_set_time > 0 && _rx_count > 0)
+        avg_delay = _time_delay_sum.dbl() / (double)_rx_count;
+
+    double last_loss_rate = 0;
+    if (_tx_seq_id > 0)
+        last_loss_rate = (double)_loss_seq_id_cnt / (double)(_tx_seq_id + 1);
+
+    if (_result_csv.is_open())
+    {
+        if (_temp_str_counter > 0)
+            _result_csv << _temp_str.str();
+
+        _result_csv << endl << "Final Statistics" << endl
+                   << "Frames Received(Current/Total): " << _rx_count << "/" << (_tx_seq_id + 1) << "\n"
+                   << "Average Delay: " << avg_delay << " seconds\n"
+                   << "Frame Loss Rate: " << (last_loss_rate * 100) << "%\n";
+        _result_csv.close();
+    }
+}

@@ -1,0 +1,198 @@
+#include "FileReceiverQuic.h"
+#include <limits>
+#include <iomanip>
+
+namespace simu5g {
+Define_Module(FileReceiverQuic);
+}
+
+using namespace inet;
+using namespace omnetpp;
+using namespace std;
+
+void simu5g::FileReceiverQuic::initialize(int stage)
+{
+    cSimpleModule::initialize(stage);
+
+    if (stage == INITSTAGE_LOCAL)
+    {
+        _rx_count = 0;
+        _rx_byte_sum_window = 0;
+        _tx_seq_id = 0;
+        _rx_seq_id = 0;
+        _loss_seq_id_cnt = 0;
+        
+        _time_delay_sum = SIMTIME_ZERO;
+        _time_packet_last = SIMTIME_ZERO;
+        _time_last_inst_tp_cal = SIMTIME_ZERO;
+        _time_window_size = WINDOW_SIZE;
+        
+        // QUIC-specific initialization
+        _next_expected_seq = 0;
+        _reorder_buffer.clear();
+        
+        _temp_str.str("");
+        _temp_str.clear();
+        _temp_str_counter = 0;
+
+        // Create CSV file with quic_ prefix
+        stringstream fileName;
+        int ueIndex = getParentModule()->getIndex();
+        std::ostringstream ueStr;
+        ueStr << std::setw(2) << std::setfill('0') << ueIndex;
+        int runNumber = getEnvir()->getConfigEx()->getActiveRunNumber();
+        std::ostringstream runStr;
+        runStr << std::setw(2) << std::setfill('0') << runNumber;
+
+        fileName << "results/quic_run" << runStr.str() << "_ue" << ueStr.str() << "_stats.csv";
+        
+        _result_csv.open(fileName.str());
+        if (_result_csv.is_open())
+        {
+            _result_csv << "Time,Rx_ID,Rx_Delay,Rx_Gap,Inst_Tp,LossRate\n";
+        }
+    }
+    else if (stage == INITSTAGE_APPLICATION_LAYER)
+    {
+        int port = par("localPort");
+        if (port != -1)
+        {
+            socket.setOutputGate(gate("socketOut"));
+            socket.bind(port);
+        }
+    }
+}
+
+void simu5g::FileReceiverQuic::handleMessage(cMessage *msg)
+{
+    if (msg->isSelfMessage())
+    {
+        return;
+    }
+
+    Packet* pPacket = check_and_cast<Packet*>(msg);
+    auto fileHeader = pPacket->popAtFront<FilePacket>();
+
+    _tx_seq_id = fileHeader->getIDframe();
+
+    // QUIC-specific: Better loss detection with reordering buffer
+    // Check if packet is out of order
+    if (_tx_seq_id != _next_expected_seq)
+    {
+        // Store out-of-order packet in reorder buffer
+        _reorder_buffer[_tx_seq_id] = fileHeader->getPayloadTimestamp();
+        
+        // Count packets missing between next_expected and received
+        if (_tx_seq_id > _next_expected_seq)
+        {
+            // Potential packet loss
+            for (unsigned long seq = _next_expected_seq; seq < _tx_seq_id; seq++)
+            {
+                if (_reorder_buffer.find(seq) == _reorder_buffer.end())
+                {
+                    // This packet is actually lost
+                    _loss_seq_id_cnt++;
+                }
+            }
+        }
+    }
+    
+    // Process this packet
+    _next_expected_seq = std::max(_next_expected_seq, _tx_seq_id + 1);
+    _rx_seq_id = _tx_seq_id;
+    _rx_count++;
+
+    // Warmup period check
+    if (simTime() > getSimulation()->getWarmupPeriod())
+    {
+        SimTime rx_time = simTime();
+        int rx_data_size = fileHeader->getPayloadSize();
+
+        // Calculate packet delay
+        SimTime tx_time = fileHeader->getPayloadTimestamp();
+        SimTime rx_delay = rx_time - tx_time;
+        _time_delay_sum += rx_delay;
+
+        // Calculate time since last packet
+        SimTime time_since_last_packet = SIMTIME_ZERO;
+        if (_time_packet_last > SIMTIME_ZERO)
+            time_since_last_packet = rx_time - _time_packet_last;
+        _time_packet_last = rx_time;
+
+        // Instant Throughput
+        double inst_tp = 0.0;
+        _rx_byte_sum_window += rx_data_size;
+        if (rx_time - _time_last_inst_tp_cal >= _time_window_size)
+        {
+            SimTime win = rx_time - _time_last_inst_tp_cal;
+            inst_tp = (double)_rx_byte_sum_window / win.dbl();
+            _rx_byte_sum_window = 0;
+            _time_last_inst_tp_cal = rx_time;
+        }
+
+        // Loss Rate
+        double loss_rate = 0.0;
+        if (_tx_seq_id > 0)
+            loss_rate = (double)_loss_seq_id_cnt / (double)(_tx_seq_id + 1);
+
+        // Write to CSV
+        _temp_str << rx_time.dbl() << ","
+                << _rx_count << ","
+                << rx_delay << ","
+                << time_since_last_packet << ","
+                << inst_tp << ","
+                << loss_rate << "\n";
+        _temp_str_counter++;
+
+        // Flush periodically
+        if (_temp_str_counter >= 200)
+        {
+            if (_result_csv.is_open())
+            {
+                _result_csv << _temp_str.str();
+                _result_csv.flush();
+            }
+            _temp_str.str("");
+            _temp_str.clear();
+            _temp_str_counter = 0;
+        }
+    }
+
+    delete msg;
+}
+
+void simu5g::FileReceiverQuic::processInOrderPackets()
+{
+    // Process packets in order from reorder buffer
+    // This is called when we detect we can process buffered packets
+    while (_reorder_buffer.find(_next_expected_seq) != _reorder_buffer.end())
+    {
+        _reorder_buffer.erase(_next_expected_seq);
+        _next_expected_seq++;
+    }
+}
+
+void simu5g::FileReceiverQuic::finish()
+{
+    double avg_delay = 0.0;
+    SimTime cum_set_time = simTime() - getSimulation()->getWarmupPeriod();
+    if (cum_set_time > 0 && _rx_count > 0)
+        avg_delay = _time_delay_sum.dbl() / (double)_rx_count;
+
+    double last_loss_rate = 0;
+    if (_tx_seq_id > 0)
+        last_loss_rate = (double)_loss_seq_id_cnt / (double)(_tx_seq_id + 1);
+
+    if (_result_csv.is_open())
+    {
+        if (_temp_str_counter > 0)
+            _result_csv << _temp_str.str();
+
+        _result_csv << endl << "Final Statistics" << endl
+                   << "Frames Received(Current/Total): " << _rx_count << "/" << (_tx_seq_id + 1) << "\n"
+                   << "Average Delay: " << avg_delay << " seconds\n"
+                   << "Frame Loss Rate: " << (last_loss_rate * 100) << "%\n"
+                   << "QUIC Reorder Buffer Size: " << _reorder_buffer.size() << "\n";
+        _result_csv.close();
+    }
+}
